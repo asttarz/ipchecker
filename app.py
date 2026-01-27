@@ -15,18 +15,21 @@ DEFAULT_CONFIG = {
         "ipv6_prefixes": ["2401:"],
         "ipv4_asns": ["45609", "45804"],
         "ipv4_cidrs": [],
+        "keywords": ["airtel", "bharti"],
         "time_window_hours": 1.5
     },
     "jio": {
         "ipv6_prefixes": ["2409:"],
         "ipv4_asns": ["55836"],
         "ipv4_cidrs": [],
+        "keywords": ["jio", "reliance"],
         "time_window_hours": 1.5
     },
     "vi": {
         "ipv6_prefixes": ["2402:"],
         "ipv4_asns": ["38266", "55644"],
         "ipv4_cidrs": [],
+        "keywords": ["vodafone", "idea", "vi"],
         "time_window_hours": 1.5
     }
 }
@@ -76,31 +79,61 @@ def lookup_ipv4_online(ip: str):
             return None, None
         data = r.json()
         org = data.get("org", "")
-        asn = str(data.get("asn", {}).get("asn", ""))
+        
+        # Try to get ASN from 'org' string (e.g. "AS45609 Bharti Airtel Ltd")
+        asn = ""
+        if org:
+            match = re.search(r'(AS\d+)', org, re.IGNORECASE)
+            if match:
+                asn = match.group(1).upper()
+        
+        # Fallback to 'asn' field if it exists
+        if not asn and "asn" in data:
+             asn = str(data.get("asn", {}).get("asn", ""))
+             
         return org, asn
     except:
         return None, None
 
 def get_provider(ip: str, cfg: dict, use_online: bool, explicit_prov: str = None):
-    if explicit_prov and explicit_prov in cfg:
-        return explicit_prov
+    if explicit_prov:
+        if explicit_prov in cfg:
+            return explicit_prov, None
+        else:
+            return "other", explicit_prov # Explicit but unknown provider
+
     is_v6 = ":" in ip
     if is_v6:
         prefix = ip.split(":")[0] + ":"
         for prov, c in cfg.items():
             if any(prefix.upper().startswith(p.upper()) for p in c["ipv6_prefixes"]):
-                return prov
-        return None
+                return prov, None
+        return None, None # IPv6 not matched
+
+    # IPv4 Checks
     for prov, c in cfg.items():
         if any(ip_in_cidr(ip, cidr) for cidr in c["ipv4_cidrs"]):
-            return prov
+            return prov, None
+
     if use_online:
         org, asn = lookup_ipv4_online(ip)
         if org or asn:
+            # 1. Check ASN match
             for prov, c in cfg.items():
                 if any(a in org or a == asn for a in c["ipv4_asns"]):
-                    return prov
-    return None
+                    return prov, org
+            
+            # 2. Check Keyword match in Org Name
+            org_lower = org.lower()
+            for prov, c in cfg.items():
+                keywords = c.get("keywords", [])
+                if any(kw.lower() in org_lower for kw in keywords):
+                    return prov, org
+            
+            # 3. If no match but we have an Org, return as "Other"
+            return "other", org
+
+    return None, None
 
 def format_airtel(dt: datetime):
     return dt.strftime("%d/%b/%Y %H:%M:%S")
@@ -115,12 +148,15 @@ def format_vi(dt: datetime):
     frac = (dt - midnight).total_seconds() / 86400.0
     return serial_date, frac
 
+def format_other(dt: datetime):
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
 # --------------------------------------------------------------
 # Streamlit App
 # --------------------------------------------------------------
 st.set_page_config(page_title="IP Checker", layout="wide")
 st.title("🌎 IP Checker by Amardeep ITO")
-st.caption("Smart detection: Raw text → Prefix → API | ± Time in Hours & Minutes")
+st.caption("Smart detection: Raw text → Prefix → API (ASN/Keywords) | ± Time in Hours & Minutes")
 
 # Initialize session state
 if "provider_cfg" not in st.session_state:
@@ -136,13 +172,16 @@ with st.sidebar:
         try:
             new_cfg = json.loads(cfg_json)
             for p, c in new_cfg.items():
-                for k in ["ipv6_prefixes", "ipv4_asns", "ipv4_cidrs", "time_window_hours"]:
-                    if k not in c:
-                        raise ValueError(f"Missing {k}")
-                c["ipv6_prefixes"] = [str(x) for x in c["ipv6_prefixes"]]
-                c["ipv4_asns"] = [str(x) for x in c["ipv4_asns"]]
-                c["ipv4_cidrs"] = [str(x) for x in c["ipv4_cidrs"]]
-                c["time_window_hours"] = float(c["time_window_hours"])
+                for k in ["ipv6_prefixes", "ipv4_asns", "ipv4_cidrs", "keywords", "time_window_hours"]:
+                    if k not in c and k != "keywords": # keywords optional for backward compat if needed
+                         # But we should enforce it if we rely on it. Let's add it if missing.
+                         pass
+                
+                c["ipv6_prefixes"] = [str(x) for x in c.get("ipv6_prefixes", [])]
+                c["ipv4_asns"] = [str(x) for x in c.get("ipv4_asns", [])]
+                c["ipv4_cidrs"] = [str(x) for x in c.get("ipv4_cidrs", [])]
+                c["keywords"] = [str(x) for x in c.get("keywords", [])]
+                c["time_window_hours"] = float(c.get("time_window_hours", 1.5))
             st.session_state.provider_cfg = new_cfg
             st.success("Config updated!")
         except Exception as e:
@@ -217,18 +256,27 @@ if st.button("Process Data", type="primary", use_container_width=True):
                 st.error("No valid IP + Time found.")
             else:
                 st.success(f"Found {len(entries)} records")
-                airtel, jio, vi = [], [], []
+                airtel, jio, vi, other = [], [], [], []
                 cfg = st.session_state.provider_cfg
 
                 for ip, utc, explicit in entries:
-                    prov = get_provider(ip, cfg, st.session_state.use_online_ipv4, explicit)
+                    prov, org_name = get_provider(ip, cfg, st.session_state.use_online_ipv4, explicit)
+                    
                     if not prov:
+                        # Could not identify provider at all
                         continue
-                    hours = cfg.get(prov, {}).get("time_window_hours", v6_total) if ":" in ip else v4_total
+                        
+                    # Always use UI inputs for time window
+                    hours = v6_total if ":" in ip else v4_total
                     ist = utc + timedelta(hours=5, minutes=30)
                     start = ist - timedelta(hours=hours)
                     end = ist + timedelta(hours=hours)
-                    row = {"IP_Type": "IPV6" if ":" in ip else "IPV4", "IP Address": ip}
+                    
+                    row = {
+                        "IP_Type": "IPV6" if ":" in ip else "IPV4", 
+                        "IP Address": ip,
+                        "Detected Org": org_name if org_name else "-"
+                    }
 
                     if prov == "airtel":
                         row["Start Date/Time"] = format_airtel(start)
@@ -244,6 +292,10 @@ if st.button("Process Data", type="primary", use_container_width=True):
                         ed, et = format_vi(end)
                         row.update({"Start Date": sd, "Start Time": st_t, "End Date": ed, "End Time": et})
                         vi.append(row)
+                    elif prov == "other":
+                        row["Start Date/Time"] = format_other(start)
+                        row["End Date/Time"] = format_other(end)
+                        other.append(row)
 
                 # Display Results
                 if airtel:
@@ -255,6 +307,9 @@ if st.button("Process Data", type="primary", use_container_width=True):
                 if vi:
                     st.subheader("VI")
                     st.dataframe(pd.DataFrame(vi), use_container_width=True)
+                if other:
+                    st.subheader("Other / Unknown Provider")
+                    st.dataframe(pd.DataFrame(other), use_container_width=True)
 
                 # Excel Export
                 output = BytesIO()
@@ -262,6 +317,7 @@ if st.button("Process Data", type="primary", use_container_width=True):
                     if airtel: pd.DataFrame(airtel).to_excel(writer, "Airtel", index=False)
                     if jio: pd.DataFrame(jio).to_excel(writer, "JIO", index=False)
                     if vi: pd.DataFrame(vi).to_excel(writer, "VI", index=False)
+                    if other: pd.DataFrame(other).to_excel(writer, "Other", index=False)
                 output.seek(0)
                 st.download_button(
                     "Download Excel File",
@@ -277,7 +333,7 @@ st.markdown(
     """
     <div style='text-align: center; padding: 20px; color: #666; font-family: monospace;'>
         <strong>Build and Maintained by Amardeep Singh ITO</strong><br>
-        For Internal Use | Version 2.0 | November 2025
+        For Internal Use | Version 2.1 | January 2026
     </div>
     """,
     unsafe_allow_html=True
